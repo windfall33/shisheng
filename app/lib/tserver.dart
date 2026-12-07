@@ -88,8 +88,12 @@ class LocalServer {
       res.headers.set(HttpHeaders.contentLengthHeader, '${endLimit - start}');
     }
 
-    // WAV 头（前 44 字节）；start>44 时直接从数据区给
-    Uint8List header() => _wavHeader(plannedBytes, RenderCfg.sampleRate);
+    // WAV 头（前 44 字节）；start>44 时直接从数据区给。
+    // 关键：章还没渲完时不能把「预估字节数」写进 data 长度——真实音频一旦比预估长，
+    // 播放器读到声明的长度就以为播完了，表现为播着播着突然断掉。没渲完一律写
+    // 0xFFFFFFFF（未知长度），播放器按流式读到 socket 关闭为止；渲完了才写真实长度。
+    Uint8List header() =>
+        _wavHeader(done ? plannedBytes : null, RenderCfg.sampleRate);
     var delivered = start;
     var idleDeadline = DateTime.now().add(const Duration(seconds: 300));
     if (delivered < 44) {

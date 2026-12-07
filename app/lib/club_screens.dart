@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:just_audio/just_audio.dart';
 
 import 'boot.dart';
 import 'cleanup.dart';
 import 'club_ui.dart';
 import 'design.dart';
+import 'dsp.dart';
 import 'globals.dart' show audioPlayer, prefs;
 import 'importer.dart';
 import 'library_revision.dart';
@@ -2378,7 +2382,8 @@ class _AuditionScreenState extends State<AuditionScreen> {
   List<CastMember> get _cast {
     final book = _book;
     if (book != null) {
-      return castForBook(book.ir, voices: _voices, limit: 4);
+      // 换音色要能覆盖全部角色，不再只列前 4 个。
+      return castForBook(book.ir, voices: _voices, limit: 40);
     }
     return const <CastMember>[
       CastMember(
@@ -2427,6 +2432,75 @@ class _AuditionScreenState extends State<AuditionScreen> {
         break;
     }
     if (mounted) setState(() {});
+  }
+
+  // ------------------------------------------------------------ 逐角色换音色
+
+  String _genderOf(String name) {
+    final p = _book?.ir.personas[name];
+    if (p != null) return p.gender;
+    return guessGender(name);
+  }
+
+  Future<void> _openVoicePicker(CastMember member) async {
+    final book = _book;
+    if (book == null) return;
+    final chosen = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: AppTokens.of(context).surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (_) => _VoicePickerSheet(
+        title: member.narrator ? '旁白音色' : '「${member.name}」的音色',
+        subtitle: member.narrator
+            ? '旁白是整本书的主声，选一个长时间听不累的。'
+            : '这个角色全篇都用这一把声音。',
+        gender: member.narrator ? null : _genderOf(member.name),
+        currentSid: member.sid,
+        bookTitle: book.title,
+      ),
+    );
+    if (chosen != null) await _applyVoice(member: member, sid: chosen);
+  }
+
+  Future<void> _applyVoice({
+    required CastMember member,
+    required int sid,
+  }) async {
+    final book = _book;
+    if (book == null) return;
+    final bid = book.bid;
+    final v = await Data.loadVoices(bid);
+    if (member.narrator) {
+      v.setNarrator(sid);
+    } else {
+      v.setCharacter(member.name, sid);
+    }
+    v.bumpRev();
+    await Data.saveVoices(bid, v);
+    // 已渲好的章是旧音色拼出来的，作废重排；段级缓存按 sid 分键，没换声的角色仍命中。
+    if (!Boot.preview) {
+      try {
+        await Renderer.instance.invalidateBook(bid);
+      } catch (_) {}
+    }
+    // 正在听这本书：停掉旧音频，下次播放按新音色重排，避免听到一半换声。
+    if (NowPlaying.instance.book?.bid == bid) {
+      try {
+        await clearAudioSource();
+      } catch (_) {}
+    }
+    invalidateBookItem(bid);
+    if (!mounted) return;
+    setState(() => _voices = v);
+    final who = member.narrator ? '旁白' : member.name;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已把「$who」换成 ${VoicePool.sidName(sid)}，重新播放会用新音色。'),
+      ),
+    );
   }
 
   @override
@@ -2528,6 +2602,7 @@ class _AuditionScreenState extends State<AuditionScreen> {
                           role: _roleOf(cast[i]),
                           source: _sourceLabel,
                           index: i,
+                          onTap: () => _openVoicePicker(cast[i]),
                         ),
                       ),
                   const SizedBox(height: 24),
@@ -2742,12 +2817,14 @@ class _VoiceCard extends StatelessWidget {
   final String role;
   final String source;
   final int index;
+  final VoidCallback? onTap;
 
   const _VoiceCard({
     required this.member,
     required this.role,
     required this.source,
     required this.index,
+    this.onTap,
   });
 
   @override
@@ -2757,6 +2834,7 @@ class _VoiceCard extends StatelessWidget {
       color: index.isEven ? t.surface : t.surfaceAlt,
       shadow: 3,
       padding: const EdgeInsets.fromLTRB(13, 12, 13, 12),
+      onTap: onTap,
       child: Row(
         children: <Widget>[
           ClubAvatar(member: member, size: 52),
@@ -2780,7 +2858,7 @@ class _VoiceCard extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '$role · ${member.voiceCode}',
+                  '$role · ${member.voiceCode} · ${VoicePool.voiceTag(member.sid)}',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: AppType.caption.copyWith(
@@ -2800,12 +2878,227 @@ class _VoiceCard extends StatelessWidget {
           const SizedBox(width: 8),
           Column(
             children: <Widget>[
-              Icon(Icons.mic_none_rounded, size: 20, color: t.muted),
-              const SizedBox(height: 18),
-              Icon(Icons.lock_outline_rounded, size: 13, color: t.faint),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                decoration: BoxDecoration(
+                  color: t.coral,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: t.outline, width: 1.6),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(Icons.record_voice_over_rounded,
+                        size: 13, color: t.onAccent),
+                    const SizedBox(width: 3),
+                    Text(
+                      '换声',
+                      style: AppType.caption.copyWith(
+                        color: t.onAccent,
+                        fontSize: 11,
+                        letterSpacing: 0,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// 换音色的底部选择器：列出该性别可选的全部音色，可试听、可回退到自动。
+class _VoicePickerSheet extends StatefulWidget {
+  final String title;
+  final String subtitle;
+  final String? gender; // null = 不限（旁白）
+  final int currentSid;
+  final String bookTitle;
+
+  const _VoicePickerSheet({
+    required this.title,
+    required this.subtitle,
+    required this.currentSid,
+    this.gender,
+    this.bookTitle = '',
+  });
+
+  @override
+  State<_VoicePickerSheet> createState() => _VoicePickerSheetState();
+}
+
+class _VoicePickerSheetState extends State<_VoicePickerSheet> {
+  final AudioPlayer _player = AudioPlayer();
+  int? _previewing;
+  int _genderFilter = 0; // 0 全部 / 1 女 / 2 男（仅旁白用）
+
+  @override
+  void dispose() {
+    unawaited(_player.dispose());
+    super.dispose();
+  }
+
+  List<int> get _candidates {
+    if (widget.gender != null) return VoicePool.sidsFor(widget.gender!);
+    if (_genderFilter == 1) return VoicePool.sidsFor('female');
+    if (_genderFilter == 2) return VoicePool.sidsFor('male');
+    return <int>[
+      ...VoicePool.sidsFor('female'),
+      ...VoicePool.sidsFor('male'),
+    ];
+  }
+
+  void _toast(String s) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(s)));
+  }
+
+  Future<void> _preview(int sid) async {
+    if (Boot.preview) {
+      _toast('桌面预览模式没有音频，装到手机上可试听');
+      return;
+    }
+    if (!Boot.ready) {
+      _toast('语音引擎还在准备，几秒后再试听');
+      return;
+    }
+    setState(() => _previewing = sid);
+    try {
+      final dir = await Directory.systemTemp.createTemp('ss_preview');
+      final rawPath = '${dir.path}${Platform.pathSeparator}p.f32';
+      final r = await Boot.tts
+          .synth('这是这个角色的声音，你听听看。', sid, speed: 1.0, outPath: rawPath);
+      if (!r.ok || r.numSamples == 0) {
+        throw r.error ?? '合成失败';
+      }
+      final raw = await File(rawPath).readAsBytes();
+      final f32 = Float32List.view(
+          raw.buffer, raw.offsetInBytes, raw.lengthInBytes ~/ 4);
+      final wav = s16Wav(floatToS16(f32), RenderCfg.sampleRate);
+      final wavPath = '${dir.path}${Platform.pathSeparator}p.wav';
+      await File(wavPath).writeAsBytes(wav, flush: true);
+      await _player.stop();
+      await _player.setFilePath(wavPath);
+      await _player.play();
+    } catch (e) {
+      _toast('试听失败：$e');
+    } finally {
+      if (mounted) setState(() => _previewing = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final items = _candidates;
+    final height = MediaQuery.sizeOf(context).height * .72;
+    return SafeArea(
+      top: false,
+      child: SizedBox(
+        height: height,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(widget.title,
+                            style: AppType.title.copyWith(color: t.text)),
+                        const SizedBox(height: 2),
+                        Text(widget.subtitle,
+                            style: AppType.caption.copyWith(color: t.muted)),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: t.muted),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ],
+              ),
+            ),
+            if (widget.gender == null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                child: Wrap(
+                  spacing: 8,
+                  children: <Widget>[
+                    _Pill(
+                      label: '全部',
+                      selected: _genderFilter == 0,
+                      onTap: () => setState(() => _genderFilter = 0),
+                    ),
+                    _Pill(
+                      label: '女声',
+                      selected: _genderFilter == 1,
+                      onTap: () => setState(() => _genderFilter = 1),
+                    ),
+                    _Pill(
+                      label: '男声',
+                      selected: _genderFilter == 2,
+                      onTap: () => setState(() => _genderFilter = 2),
+                    ),
+                  ],
+                ),
+              ),
+            Divider(height: 1, color: t.line),
+            Expanded(
+              child: ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (ctx, i) {
+                  final sid = items[i];
+                  final selected = sid == widget.currentSid;
+                  return ListTile(
+                    title: Text(
+                      VoicePool.sidName(sid),
+                      style: AppType.body.copyWith(
+                        color: t.text,
+                        fontWeight:
+                            selected ? FontWeight.w700 : FontWeight.w400,
+                      ),
+                    ),
+                    subtitle: Text(
+                      VoicePool.voiceTag(sid),
+                      style: AppType.caption.copyWith(color: t.muted),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        IconButton(
+                          icon: Icon(
+                            _previewing == sid
+                                ? Icons.graphic_eq_rounded
+                                : Icons.play_circle_outline_rounded,
+                            color: t.coral,
+                          ),
+                          tooltip: '试听',
+                          onPressed:
+                              _previewing == null ? () => _preview(sid) : null,
+                        ),
+                        Icon(
+                          selected
+                              ? Icons.check_circle_rounded
+                              : Icons.radio_button_unchecked_rounded,
+                          color: selected ? t.coral : t.faint,
+                        ),
+                      ],
+                    ),
+                    onTap: () => Navigator.pop(context, sid),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

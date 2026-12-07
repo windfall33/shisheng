@@ -72,6 +72,28 @@ class VoicePool {
   }
 
   static bool isFemale(int sid) => femaleSids.contains(sid);
+
+  /// 某性别可选的 sid 列表（试听/换声选择器用）。
+  static List<int> sidsFor(String gender) => gender == 'female'
+      ? List<int>.from(femaleSids)
+      : List<int>.from(maleSids);
+
+  /// 音色档案（f0/质心），没有就返回 null。
+  static VoiceProfile? profile(int sid) {
+    for (final v in voiceProfiles) {
+      if (v.sid == sid) return v;
+    }
+    return null;
+  }
+
+  /// 给换声选择器一句人话：女·偏低 / 男·中音 之类。
+  static String voiceTag(int sid) {
+    final p = profile(sid);
+    if (p == null) return isFemale(sid) ? '女声' : '男声';
+    final f = p.f0;
+    final g = f < 150 ? '低沉' : (f < 235 ? '中音' : '偏亮');
+    return '${p.gender == 'female' ? '女' : '男'} · $g';
+  }
 }
 
 // ---------------------------------------------------------------- 性别启发
@@ -104,6 +126,81 @@ class BookVoices {
       (cfg['defaults']?['dialogue_m'] as num?)?.toInt() ?? VoicePool.defaultDialogueM;
   int dialogueF() =>
       (cfg['defaults']?['dialogue_f'] as num?)?.toInt() ?? VoicePool.defaultDialogueF;
+
+  // ---------------------------------------------------------------- 读写 / 版本
+
+  /// 音色配置版本：用户每改一次角色音色就 +1。渲染层把它记进章节索引，
+  /// 版本对不上就说明这章是旧音色渲的，需要重排。
+  int get rev => (cfg['rev'] as num?)?.toInt() ?? 0;
+  bool get assigned => cfg['assign_v2'] == true;
+  void markAssigned() => cfg['assign_v2'] = true;
+  void bumpRev() => cfg['rev'] = rev + 1;
+
+  void setNarrator(int sid) {
+    final d = (cfg['defaults'] ??= <String, dynamic>{}) as Map;
+    d['narrator'] = sid;
+  }
+
+  void setDialogueM(int sid) {
+    final d = (cfg['defaults'] ??= <String, dynamic>{}) as Map;
+    d['dialogue_m'] = sid;
+  }
+
+  void setDialogueF(int sid) {
+    final d = (cfg['defaults'] ??= <String, dynamic>{}) as Map;
+    d['dialogue_f'] = sid;
+  }
+
+  /// 手工指定某个角色的音色。sid 传 null 表示清除、交回自动匹配。
+  void setCharacter(String name, int? sid) {
+    final c = (cfg['characters'] ??= <String, dynamic>{}) as Map;
+    if (sid == null) {
+      c.remove(name);
+    } else {
+      c[name] = sid;
+    }
+  }
+
+  /// 给所有角色一次性落地「唯一、性别正确、尽量贴合年龄/气质」的音色。
+  /// 只在书第一次打开时调用一次，结果写进 voices.json，之后稳定不变——
+  /// 这样同一个人全篇恒定一把声音，且不会两个角色撞成同一把。
+  ///
+  /// 分配顺序固定（名字排序），用「已占用集合」线性避让，避免哈希撞车。
+  void assignAll(Iterable<String> speakers, {Map<String, Persona>? personas}) {
+    final chars = (cfg['characters'] ??= <String, dynamic>{}) as Map;
+    final used = <int>{narrator(), dialogueM(), dialogueF()};
+    for (final v in chars.values) {
+      if (v is num) used.add(v.toInt());
+    }
+    final names = speakers.toList()..sort();
+    for (final raw in names) {
+      final n = raw.trim();
+      if (n.isEmpty || n == '旁白' || chars.containsKey(n)) continue;
+      final persona = personas?[n];
+      final gender =
+          (persona?.gender ?? guessGender(n)) == 'female' ? 'female' : 'male';
+      int? pick;
+      // 先试年龄+气质匹配，命中且没被别人占用就用它
+      if (persona != null && persona.score >= 1) {
+        final pid = matchPersonaVoice(persona);
+        if (pid != null && !used.contains(pid)) pick = pid;
+      }
+      // 否则在同性别池里挑一把还没被占用的，起点由名字哈希决定（稳定但分散）
+      if (pick == null) {
+        final pool = gender == 'female' ? VoicePool.femaleSids : VoicePool.maleSids;
+        final avail = pool.where((s) => !used.contains(s)).toList();
+        if (avail.isEmpty) {
+          pick = gender == 'female' ? dialogueF() : dialogueM();
+        } else {
+          final h = sha1.convert(utf8.encode('$gender:$n')).bytes;
+          final v = ((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]).abs();
+          pick = avail[v % avail.length];
+        }
+      }
+      chars[n] = pick;
+      used.add(pick);
+    }
+  }
 
   int _distinct(String gender, String name) {
     final pool = gender == 'female' ? VoicePool.femaleSids : VoicePool.maleSids;

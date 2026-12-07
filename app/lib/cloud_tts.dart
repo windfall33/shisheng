@@ -34,7 +34,11 @@ class CloudTts {
   }
 
   /// 渲染层发现云端一段合成失败、已临时改用本机音色时调用。
+  /// 同时把「在线」判定压成离线一小段时间（见 _ttl），让下一章直接走本机，
+  /// 而不是每个句子再各等一次超时。
   static void noteFallback() {
+    _online = false;
+    _checkedAt = DateTime.now();
     _noteStatus('云端合成失败，已回退本机（$_hhmm()）');
   }
 
@@ -139,18 +143,23 @@ class CloudTts {
     final mp3Path = '$outPath.mp3';
     try {
       tts = FlutterEdgeTts(voice: voice);
-      await tts.synthesizeToFile(
-        text,
-        audioFilePath: mp3Path,
-        prosody: EdgeTtsProsody(
-            rate: rate.toStringAsFixed(2), pitch: pitch, volume: '100'),
-      );
+      // 整段兜底超时：Edge 是私有接口，偶尔会「连上了但不回音频」把 WebSocket
+      // 挂死。没有这个超时，渲染线程会一直等这一段，播放端追不上就表现为断流。
+      await tts
+          .synthesizeToFile(
+            text,
+            audioFilePath: mp3Path,
+            prosody: EdgeTtsProsody(
+                rate: rate.toStringAsFixed(2), pitch: pitch, volume: '100'),
+          )
+          .timeout(const Duration(seconds: 30));
       final mp3 = File(mp3Path);
       if (!await mp3.exists() || await mp3.length() == 0) {
         return CloudReply(false, error: 'empty mp3');
       }
-      final pcm = await _audioChannel.invokeMethod<Uint8List>(
-          'decodeMp3', {'path': mp3Path});
+      final pcm = await _audioChannel
+          .invokeMethod<Uint8List>('decodeMp3', {'path': mp3Path})
+          .timeout(const Duration(seconds: 10));
       if (pcm == null || pcm.isEmpty) {
         return CloudReply(false, error: 'decode empty');
       }

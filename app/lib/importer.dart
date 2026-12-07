@@ -52,6 +52,9 @@ Future<(String, BookIR)?> importTxt() async {
   final bid = newBookId(ir.title);
   await Data.saveBook(bid, ir);
   await Data.saveVoices(bid, BookVoices.defaults(bookTitle: ir.title));
+  // 先把角色音色一次性分配好并落盘（loadBook 内部会跑 assignAll），再开始预渲；
+  // 否则首轮合成用临时哈希音色，用户再打开书时又换了分配，已渲的章会对不上。
+  await Data.loadBook(bid);
   // ignore: avoid_print
   print('import: saved book $bid');
   await Boot.enqueueAll(bid, ir);

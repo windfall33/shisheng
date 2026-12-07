@@ -97,11 +97,33 @@ class Data {
       );
       propagateSpeakers(ir);
       ir.personas = extractPersonas(ir);
+      await _ensureAssignments(bid, ir);
       _bookCache[bid] = ir;
       return ir;
     } catch (_) {
       return null;
     }
+  }
+
+  /// 一本书第一次读进来时，把所有对白角色一次性分配成「唯一、性别正确」的音色，
+  /// 写进 voices.json 固定下来。用户之后手动换的音色不会被覆盖（已有映射跳过）。
+  static Future<void> _ensureAssignments(String bid, BookIR ir) async {
+    try {
+      final v = await loadVoices(bid);
+      if (v.assigned) return;
+      final speakers = <String>{};
+      for (final c in ir.chapters) {
+        for (final s in c.segments) {
+          if (s.type == 'narration') continue;
+          final sp = s.speaker?.trim() ?? '';
+          if (sp.isNotEmpty && sp != '旁白') speakers.add(sp);
+        }
+      }
+      v.assignAll(speakers, personas: ir.personas);
+      v.markAssigned();
+      v.bumpRev();
+      await saveVoices(bid, v);
+    } catch (_) {}
   }
 
   static Future<void> saveBook(String bid, BookIR ir) async {
@@ -227,6 +249,7 @@ class Data {
           'done': true,
           'total_ms': (idx['total_ms'] as num?)?.toInt() ?? 0,
           'pipe': idx['pipe'],
+          'voice_rev': idx['voice_rev'],
         };
       } else {
         chapters.remove('$seq');
@@ -238,8 +261,11 @@ class Data {
     } catch (_) {}
   }
 
+  static Future<String> audioDir(String bid) async =>
+      '${await bookDir(bid)}${Platform.pathSeparator}audio';
+
   static Future<String> audioPcm(String bid, int seq) async =>
-      '${await bookDir(bid)}${Platform.pathSeparator}audio'
+      '${await audioDir(bid)}'
       '${Platform.pathSeparator}${seq.toString().padLeft(5, '0')}.pcm';
 
   // ---------------------------------------------------------------- 进度

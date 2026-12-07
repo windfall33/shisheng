@@ -482,24 +482,34 @@ class _PlayerScreenState extends State<PlayerScreen> {
       }
     }
 
-    final bufferMs = (30000 * speed).round();
+    // 首缓冲只要 12 秒音频就能开声，边播边合成继续追。原来要等 30 秒，
+    // 中低端机上 synth 慢于实时时常常等到超时直接停——这是「听着听着断了」的
+    // 一个来源。12 秒 + 更长的等待窗口，先出声再追。
+    final bufferMs = 12000;
     final waitStart = DateTime.now();
+    // 音色版本对不上的旧章不能算「已就绪」——否则会先放旧音色，再被重排打断。
+    var voicesRev = 0;
+    try {
+      voicesRev = (await Data.loadVoices(widget.book.bid)).rev;
+    } catch (_) {}
     Map<String, dynamic>? widx;
     var hasData = false;
-    while (DateTime.now().difference(waitStart).inSeconds <= 120) {
+    while (DateTime.now().difference(waitStart).inSeconds <= 180) {
       widx = await Data.readIndex(widget.book.bid, s);
       final gotMs = (widx?['total_ms'] as num?)?.toInt() ?? 0;
-      final fresh = widx?['pipe'] == audioPipelineVersion;
+      final fresh = widx?['pipe'] == audioPipelineVersion &&
+          ((widx?['voice_rev'] as num?)?.toInt() ?? 0) == voicesRev;
       final done = widx?['done'] == true && fresh;
-      hasData =
-          widx != null &&
+      final hasBlocks = widx != null &&
           fresh &&
-          ((widx['blocks'] as List?)?.isNotEmpty ?? false) &&
-          (gotMs >= bufferMs || done);
+          ((widx['blocks'] as List?)?.isNotEmpty ?? false);
+      final elapsed = DateTime.now().difference(waitStart).inSeconds;
+      // 正常：够 12 秒就播；保底：等了 45 秒、已合成出 4 秒以上，就先开声，
+      // 后面边合成边续，宁可偶尔缓冲一下，也不要一直等到超时。
+      hasData = hasBlocks && (gotMs >= bufferMs || done ||
+          (elapsed >= 45 && gotMs >= 4000));
       if (hasData || token != playToken || !mounted) break;
-      if (widx != null &&
-          widx['blocks'] is List &&
-          (widx['blocks'] as List).isNotEmpty) {
+      if (hasBlocks) {
         setState(
           () => renderStat =
               '正在缓冲 ${(gotMs / 1000).round()}/${(bufferMs / 1000).round()} 秒',
@@ -520,7 +530,7 @@ class _PlayerScreenState extends State<PlayerScreen> {
           content: Text(
             err != null
                 ? '合成失败了：$err。重启 App 再试，仍不行请告诉我书名'
-                : '120 秒没等到合成结果。点播放再等一轮；反复出现请重启 App 并告诉我',
+                : '180 秒没等到合成结果。点播放再等一轮；反复出现请重启 App 并告诉我',
           ),
         ),
       );

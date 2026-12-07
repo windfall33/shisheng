@@ -90,6 +90,10 @@ Future<BookItem> loadBookItem(String bid, BookIR ir) async {
   }
   var rendered = 0;
   var ms = 0;
+  var voiceRev = 0;
+  try {
+    voiceRev = (await Data.loadVoices(bid)).rev;
+  } catch (_) {}
   final summary = await Data.readSummary(bid);
   if (summary != null &&
       summary['pipe'] == audioPipelineVersion &&
@@ -99,7 +103,8 @@ Future<BookItem> loadBookItem(String bid, BookIR ir) async {
       final entry = chapters['${c.seq}'];
       if (entry is Map &&
           entry['done'] == true &&
-          entry['pipe'] == audioPipelineVersion) {
+          entry['pipe'] == audioPipelineVersion &&
+          ((entry['voice_rev'] as num?)?.toInt() ?? 0) == voiceRev) {
         rendered++;
         ms += (entry['total_ms'] as num?)?.toInt() ?? 0;
       }
@@ -109,7 +114,9 @@ Future<BookItem> loadBookItem(String bid, BookIR ir) async {
     final entries = <String, dynamic>{};
     for (final c in ir.chapters) {
       final idx = await Data.readIndex(bid, c.seq);
-      if (idx != null && idx['done'] == true) {
+      if (idx != null &&
+          idx['done'] == true &&
+          ((idx['voice_rev'] as num?)?.toInt() ?? 0) == voiceRev) {
         final total = (idx['total_ms'] as num?)?.toInt() ?? 0;
         rendered++;
         ms += total;
@@ -117,6 +124,7 @@ Future<BookItem> loadBookItem(String bid, BookIR ir) async {
           'done': true,
           'total_ms': total,
           'pipe': audioPipelineVersion,
+          'voice_rev': voiceRev,
         };
       }
     }

@@ -32,9 +32,9 @@ class RenderCfg {
   static const trimThr = 1e-3;
   static const edgeFadeMs = 10;
   static const voiceFadeMs = 80;   // 换声交叉淡化
-  static const pausePara = 0.35;
-  static const pauseVoice = 0.14;
-  static const pauseSent = 0.06;
+  static const pausePara = 0.42;
+  static const pauseVoice = 0.18;
+  static const pauseSent = 0.13;
   static const pauseLead = 0.20;
   static const blockTargetSec = 25.0;
   static const blockTargetChars = 160;
@@ -149,11 +149,33 @@ class Renderer {
 
   bool isFocus(String bid, int seq) => _focusBid == bid && _focusSeq == seq;
 
+  /// 某本书改了角色音色：作废已渲好的章，下次播放按新音色重排。
+  /// 这里**不物理删除**音频——只丢掉这本书排队中的任务并清空完成摘要；
+  /// 真正的旧音频由 renderChapter 在发现 voice_rev 不符时自己删、自己重排，
+  /// 避免在播放/渲染过程中删文件把正在读的句柄打断。
+  Future<void> invalidateBook(String bid) async {
+    _jobs.removeWhere((j) => j.bid == bid);
+    try {
+      await Data.writeSummary(bid, <String, dynamic>{
+        'pipe': audioPipelineVersion,
+        'chapters': <String, dynamic>{},
+        'updated_at': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (_) {}
+  }
+
   Future<bool> touch(String bid, int seq, int pri) async {
     final idx = await Data.readIndex(bid, seq);
-    // 只有"当前管线版本"渲染完的章才算完成；旧版本音频要重渲
-    if (idx != null && idx['done'] == true &&
-        idx['pipe'] == audioPipelineVersion) {
+    // 只有「当前管线版本 + 当前音色版本」渲染完的章才算完成；
+    // 用户改过角色音色（rev 变了）后旧音频必须重排。
+    var voiceRev = 0;
+    try {
+      voiceRev = (await Data.loadVoices(bid)).rev;
+    } catch (_) {}
+    if (idx != null &&
+        idx['done'] == true &&
+        idx['pipe'] == audioPipelineVersion &&
+        ((idx['voice_rev'] as num?)?.toInt() ?? 0) == voiceRev) {
       return false;
     }
     for (final j in _jobs) {
@@ -241,13 +263,14 @@ class Renderer {
       'seq': seq, 'blocks': <dynamic>[], 'done': false,
       'plan_blocks': 0, 'total_bytes': 0, 'total_ms': 0,
     };
-    // 管线版本变了（DSP/拼接策略升级）：旧音频作废，整章重渲
-    final stale = idx['pipe'] != audioPipelineVersion;
+    // 管线版本变了（DSP/拼接策略升级）或角色音色版本变了：旧音频作废，整章重渲
+    final stale = idx['pipe'] != audioPipelineVersion ||
+        ((idx['voice_rev'] as num?)?.toInt() ?? 0) != voices.rev;
     if (stale) {
       idx = <String, dynamic>{
         'seq': seq, 'blocks': <dynamic>[], 'done': false,
         'plan_blocks': 0, 'total_bytes': 0, 'total_ms': 0,
-        'pipe': audioPipelineVersion,
+        'pipe': audioPipelineVersion, 'voice_rev': voices.rev,
       };
       try {
         final oldAudio = File(await Data.audioPcm(bid, seq));
@@ -284,7 +307,7 @@ class Renderer {
       idx = <String, dynamic>{
         'seq': seq, 'blocks': <dynamic>[], 'done': false,
         'plan_blocks': 0, 'total_bytes': 0, 'total_ms': 0,
-        'pipe': audioPipelineVersion,
+        'pipe': audioPipelineVersion, 'voice_rev': voices.rev,
       };
       try {
         final oldAudio = File(await Data.audioPcm(bid, seq));
@@ -294,6 +317,8 @@ class Renderer {
     }
     // 已渲完的章不改记录：它确实是云端合成的，播放页那条「云端音色」不能撒谎。
     if (idx['done'] != true) idx['backend'] = wantBackend;
+    // 记下这一章是按哪个音色版本渲的；用户换声后 rev 变了，这里对不上就重排。
+    idx['voice_rev'] = voices.rev;
     final doneBlockIds = (idx['blocks'] as List)
         .map((b) => (b as Map)['bidx'] as int).toSet();
     final dirtyVer = dirtyMapVersion;
@@ -303,6 +328,10 @@ class Renderer {
     final sink = audioFile.openWrite(mode: FileMode.append);
     // 一章只试一次 VoiceStudio：网络断了/超时就整章回本机，不在每个块重等。
     var vsDown = false;
+    // 云端 Edge 同理：一旦这一段失败（限流/令牌过期/网络抖动），本章剩下全部
+    // 直接走本机，不再每句都等一次超时——否则云一抽风就是「每句卡 60 秒再退回」，
+    // 听感上等于播着播着停了。
+    var cloudDown = false;
     try {
       for (var bidx = 0; bidx < blocks.length; bidx++) {
         if (doneBlockIds.contains(bidx)) continue;
@@ -359,12 +388,20 @@ class Renderer {
               : (cloudOn
                   ? 'edge:$edgeVoice:${edgeRate.toStringAsFixed(2)}:$edgePitch'
                   : 'k$sid');
-          final key = cacheKey(spoken, voiceKey, dirtyVer);
-          final cp = await Data.cachePath(key);
-          jobs.add(_SegJob(spoken, sid, key, cp, seg.seq, seg.type,
-              seg.speaker, seg.para, cloudOn || voiceStudioOn, display: seg.text,
-              edgeVoice: edgeVoice, edgeRate: edgeRate, edgePitch: edgePitch,
-              voiceStudio: voiceStudioOn, vsVoice: vsVoice));
+          // 句级拆分：整段旁白一次性合成，句间停顿全靠模型猜，长段会念成一片、
+          // 该停的地方不停。切成句子逐句合成后，句间插入固定短停顿，断句与语气
+          // 自然得多；时间轴也随之细到句，播放页当前句不再整段一起跳。
+          final pieces = splitSentences(spoken);
+          for (var pi = 0; pi < pieces.length; pi++) {
+            final piece = pieces[pi];
+            final key = cacheKey(piece, voiceKey, dirtyVer);
+            final cp = await Data.cachePath(key);
+            jobs.add(_SegJob(piece, sid, key, cp, seg.seq, seg.type,
+                seg.speaker, seg.para, cloudOn || voiceStudioOn,
+                display: pieces.length == 1 ? seg.text : piece,
+                edgeVoice: edgeVoice, edgeRate: edgeRate, edgePitch: edgePitch,
+                voiceStudio: voiceStudioOn, vsVoice: vsVoice));
+          }
         }
         final depth = engine.workerCount.clamp(1, 4);
         final inflight = <int, Future<_SegOut>>{};
@@ -435,6 +472,8 @@ class Renderer {
                 return localOut();
               }
               if (j.cloud) {
+                // 本章云端已判死：直接本机，别再等超时。
+                if (cloudDown) return localOut();
                 final r = await CloudTts.synth(j.text, j.edgeVoice,
                     rate: j.edgeRate, pitch: j.edgePitch, outPath: '${j.cp}.tmp');
                 if (r.ok) {
@@ -448,6 +487,7 @@ class Renderer {
                     cp: j.cp,
                   );
                 }
+                cloudDown = true;
                 PerfLog.instance.record('cloud_fallback', <String, Object?>{
                   'bid': bid, 'seq': seq, 'voice': j.edgeVoice, 'error': r.error,
                 });
@@ -529,6 +569,9 @@ class Renderer {
           'bytes': (posMs - blockStartMs) * RenderCfg.bytesPerMs,
           'segs': segsMeta,
         });
+        // 先把这一块真正写到盘上，再让 index 宣称它有这么多字节。
+        // 否则播放端会读到「索引说有、文件里还没写」的空档，表现为播着播着卡住/断流。
+        await sink.flush();
         idx['total_ms'] = posMs;
         idx['total_bytes'] = posMs * RenderCfg.bytesPerMs;
         await Data.writeIndex(bid, seq, idx);
